@@ -1,7 +1,7 @@
 """FastAPI 入口：部署日志维护 + 长事务报表 + 报表转存。
 
 启动后访问 /docs 可交互测试。核心流程：
-1. POST /reports 打开一份报表（REPEATABLE READ 长事务 + 只进续页游标）；
+1. POST /reports 打开一份报表（REPEATABLE READ 长事务，快照固定）；
 2. GET /reports/{id}/pages 按流水号翻页；
 3. POST /reports/{id}/dump 选择报表转存，分别填写数据库暂存区与
    API 本地卷的新增正文字节上限，任一处放得下即转存；
@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
-from . import db, dump, reports
+from . import db, deactivation, dump, reports
 from .config import settings
 
 
@@ -37,6 +37,12 @@ class LogCorrection(BaseModel):
     body: str | None = None
     level: str | None = None
     source: str | None = None
+
+
+class DeactivationCreate(BaseModel):
+    start_seq: int = Field(..., ge=1, description="起始流水号（含）")
+    end_seq: int = Field(..., ge=1, description="结束流水号（含）")
+    reason: str | None = Field(None, max_length=500, description="登记原因，便于排查")
 
 
 class DumpRequest(BaseModel):
@@ -112,7 +118,7 @@ def append_logs(payload: LogBatchCreate) -> dict[str, Any]:
 
 @app.get("/logs", tags=["logs"])
 def list_logs(limit: int = 50, after_seq: int = 0) -> dict[str, Any]:
-    """直接读最新数据（非快照），供维护时核对。"""
+    """直接读最新数据（非快照），供维护时核对；原文始终保留，不因停用而隐藏。"""
     with db.pool.connection() as conn:
         rows = conn.execute(
             "SELECT seq, source, level, body, body_bytes, created_at "
@@ -120,6 +126,30 @@ def list_logs(limit: int = 50, after_seq: int = 0) -> dict[str, Any]:
             (after_seq, limit),
         ).fetchall()
     return {"items": [dict(r) for r in rows], "count": len(rows)}
+
+
+@app.get("/logs/{seq}", tags=["logs"])
+def get_log(seq: int) -> dict[str, Any]:
+    """按流水号查看原文（维护排查用）。停用只影响报表可见性，
+    这里始终返回原文，并附带当前是否被某条生效登记覆盖。"""
+    with db.pool.connection() as conn:
+        row = conn.execute(
+            "SELECT seq, source, level, body, body_bytes, created_at "
+            "FROM deploy_log WHERE seq=%s",
+            (seq,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, f"流水号 {seq} 不存在")
+        covers = conn.execute(
+            "SELECT deactivation_id, start_seq, end_seq FROM log_deactivation "
+            "WHERE status='active' AND seq_range @> %s::bigint "
+            "ORDER BY deactivation_id",
+            (seq,),
+        ).fetchall()
+    item = dict(row)
+    item["deactivated"] = bool(covers)
+    item["covered_by"] = [dict(c) for c in covers]
+    return item
 
 
 @app.patch("/logs/{seq}", tags=["logs"])
@@ -159,12 +189,79 @@ def delete_log(seq: int) -> dict[str, Any]:
     return {"deleted": seq}
 
 
+# ---------------------------------------------------------------- 停用登记
+
+@app.post("/deactivations", tags=["deactivations"], status_code=201)
+def register_deactivation(payload: DeactivationCreate) -> dict[str, Any]:
+    """登记一段流水号闭区间 [start_seq, end_seq] 停用（两端都算）。
+
+    只写 log_deactivation 区间表，**不逐条改写日志**，原文完整保留；
+    操作失败时事务整体回滚，原有停用范围不变。新报表据此跳过该段，
+    已打开的报表沿用打开时的快照，不受影响。
+    """
+    with db.pool.connection() as conn:
+        try:
+            row = deactivation.register(
+                conn, payload.start_seq, payload.end_seq, payload.reason
+            )
+        except deactivation.DeactivationError as exc:
+            raise HTTPException(400, str(exc))
+        conn.commit()
+    return dict(row)
+
+
+@app.post("/deactivations/{deactivation_id}/release", tags=["deactivations"])
+def release_deactivation(deactivation_id: int) -> dict[str, Any]:
+    """按登记编号解除停用。
+
+    只解除这一条登记；仍被其他生效登记覆盖的日志继续停用。
+    只更新登记状态，不逐条改写日志；失败时原有停用范围照旧。
+    """
+    with db.pool.connection() as conn:
+        try:
+            row = deactivation.release(conn, deactivation_id)
+        except deactivation.DeactivationNotFound as exc:
+            raise HTTPException(404, str(exc))
+        except deactivation.AlreadyReleased as exc:
+            raise HTTPException(409, str(exc))
+        conn.commit()
+    return dict(row)
+
+
+@app.get("/deactivations", tags=["deactivations"])
+def list_deactivations(
+    status: str = "all", limit: int = 200, after_id: int = 0
+) -> dict[str, Any]:
+    """列出停用登记（维护核对用），可按 active / released 过滤。"""
+    if status not in ("all", "active", "released"):
+        raise HTTPException(400, "status 只能是 all / active / released")
+    with db.pool.connection() as conn:
+        rows = deactivation.list_registrations(conn, status, limit, after_id)
+        ranges = deactivation.effective_ranges(conn)
+    return {
+        "items": rows,
+        "count": len(rows),
+        "effective_ranges": ranges,
+    }
+
+
+@app.get("/deactivations/effective", tags=["deactivations"])
+def effective_deactivation_ranges() -> dict[str, Any]:
+    """当前仍生效的停用区间并集（已合并重叠/相邻，两端都含）。"""
+    with db.pool.connection() as conn:
+        ranges = deactivation.effective_ranges(conn)
+    return {"ranges": ranges, "count": len(ranges)}
+
+
 # ---------------------------------------------------------------- 报表
 
 @app.post("/reports", tags=["reports"], status_code=201)
 def open_report() -> dict[str, Any]:
-    """打开报表：新建 REPEATABLE READ 长读事务并声明只进续页游标，
-    快照在此时固定。"""
+    """打开报表：新建 REPEATABLE READ 长读事务，快照在此时固定。
+
+    打开时不预扫停用登记；之后翻页、统计、转存都在这一快照内按需判断停用区，
+    因此之后新增或解除的停用都不会改变这份报表能读到的日志。
+    """
     session = reports.registry.open()
     return {
         "report_id": str(session.report_id),
@@ -183,7 +280,7 @@ def list_reports() -> dict[str, Any]:
 
 @app.get("/reports/{report_id}/pages", tags=["reports"])
 def get_page(report_id: uuid.UUID, limit: int | None = None) -> dict[str, Any]:
-    """按流水号续页翻页（NO SCROLL 只进游标）。
+    """按流水号续页翻页；跨停用区时整段跳过（区间跳跃）。
 
     若上一次转存副本写失败，本接口会先原样重放失败缓冲页（replayed=true），
     缓冲不清除、last_seq 不推进，等待重新转存，保证未读日志一行不丢。
@@ -252,7 +349,7 @@ def dump_report(report_id: uuid.UUID, payload: DumpRequest) -> dict[str, Any]:
     * 分别填写数据库暂存区与 API 本地卷的新增正文字节上限；
     * 暂存与成品都计入，峰值按新增正文的 2 份核算；
     * 任一处放得下即转存（优先数据库），已交付的页不再复制；
-    * 空间不足返回 507；副本写失败清理半份副本，原事务和游标仍可用（500）；
+    * 空间不足返回 507；副本写失败清理半份副本，原事务仍可用（500）；
     * 成功后用独立数据库连接确认原事务已结束。
     """
     try:

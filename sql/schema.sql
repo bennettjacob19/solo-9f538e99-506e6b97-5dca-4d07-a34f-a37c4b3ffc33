@@ -11,6 +11,28 @@ CREATE TABLE IF NOT EXISTS deploy_log (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- 1.1 停用登记：按流水号区间（两端都含）屏蔽误采集的日志。
+-- 只登记区间，绝不逐条改写 deploy_log；解除 = 打 released_at，不删历史。
+CREATE TABLE IF NOT EXISTS log_deactivation (
+    deactivation_id BIGSERIAL PRIMARY KEY,       -- 登记编号
+    start_seq       BIGINT NOT NULL CHECK (start_seq >= 1),
+    end_seq         BIGINT NOT NULL CHECK (end_seq >= start_seq),
+    -- 生成的半开区间 [start, end+1)；查停用只用这个列，不扫日志行
+    seq_range       INT8RANGE GENERATED ALWAYS AS
+                    (int8range(start_seq, end_seq, '[]')) STORED,
+    reason          TEXT,
+    status          TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active','released')),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    released_at     TIMESTAMPTZ
+);
+-- 覆盖查询（seq_range @> seq）与“下一个停用区起点”（lower）都走索引；
+-- 只索引仍在生效的登记，解除后的登记不参与翻页判断。
+CREATE INDEX IF NOT EXISTS idx_log_deactivation_range
+    ON log_deactivation USING GIST (seq_range) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_log_deactivation_lower
+    ON log_deactivation (lower(seq_range)) WHERE status = 'active';
+
 -- 2. 报表登记：每份打开的长读事务对应一行
 CREATE TABLE IF NOT EXISTS report (
     report_id       UUID PRIMARY KEY,

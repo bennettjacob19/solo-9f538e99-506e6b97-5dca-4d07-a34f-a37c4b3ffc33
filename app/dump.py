@@ -23,8 +23,6 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-import psycopg
-
 from . import db, reports
 from .config import settings
 
@@ -38,7 +36,7 @@ class InsufficientSpace(RuntimeError):
 
 
 class DumpFailure(RuntimeError):
-    """副本写失败，半份副本已清理，原事务与游标仍可用（HTTP 500）。"""
+    """副本写失败，半份副本已清理，原事务与报表快照仍可用（HTTP 500）。"""
 
 
 @dataclass
@@ -161,7 +159,7 @@ def _run_database(
             session, settings.dump_batch_size, consume, fail_after_rows
         )
 
-        # 游标已读完：暂存转正（INSERT 唯一键保证重跑幂等，已交付页不会重复）
+        # 可见未读日志已全部暂存：暂存转正（唯一键保证重跑幂等，已交付页不重复）
         conn.execute(
             "INSERT INTO report_archive(report_id, seq, source, level, body, body_bytes) "
             "SELECT report_id, seq, source, level, body, body_bytes "
@@ -228,7 +226,9 @@ def _run_local(
                     ensure_ascii=False,
                 )
                 fh.write(line + "\n")
-                new_bytes += len((line + "\n").encode("utf-8"))
+                # 统一按“正文字节”计数（与容量口径、remaining 一致），
+                # JSONL 实际文件字节由 /volume 另行统计。
+                new_bytes += int(r["body_bytes"])
             fh.flush()
             rows_copied += len(page)
 
